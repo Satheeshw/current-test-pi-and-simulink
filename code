@@ -1,0 +1,93 @@
+import socket
+import time
+import random
+import spidev
+import numpy as np
+import pandas as pd
+from scipy.fft import rfft, rfftfreq
+from scipy.stats import skew, kurtosis
+from scipy.signal import butter, filtfilt
+import os
+
+# ----------------------------
+# TCP SERVER SETUP
+# ----------------------------
+server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+server.bind(('0.0.0.0', 5000))
+server.listen(1)
+
+print("Waiting for Simulink connection...")
+conn, addr = server.accept()
+print("Connected to:", addr)
+
+# ----------------------------
+# YOUR EXISTING CODE CONTINUES
+# ----------------------------
+
+spi = spidev.SpiDev()
+spi.open(0, 0)
+spi.max_speed_hz = 1350000
+
+VREF = 3.3
+SAMPLES = 4000
+FS = 1000
+
+V_CAL = 455
+I_CAL = 30
+
+def read_adc(channel):
+    cmd = 0b110 | (channel >> 2)
+    cmd2 = (channel & 0x3) << 6
+    adc = spi.xfer2([cmd, cmd2, 0])
+    return ((adc[1] & 15) << 8) | adc[2]
+
+try:
+    while True:
+        v_samples = []
+        i_samples = []
+
+        for _ in range(SAMPLES):
+            v = (read_adc(0) / 4095.0) * VREF
+            i = (read_adc(1) / 4095.0) * VREF
+            v_samples.append(v)
+            i_samples.append(i)
+            time.sleep(1 / FS)
+
+        v_samples = np.array(v_samples)
+        i_samples = np.array(i_samples)
+
+        # --- Offset + calibration ---
+        v_real = (v_samples - np.mean(v_samples)) * V_CAL
+        i_real = (i_samples - np.mean(i_samples)) * I_CAL
+
+        # --- RMS ---
+        Vrms = np.sqrt(np.mean(v_real**2))
+        Irms = np.sqrt(np.mean(i_real**2))
+
+        print(f"Irms: {Irms:.2f} A")
+
+        # ----------------------------
+        # 🔥 SEND TO SIMULINK
+        # ----------------------------
+        try:
+            message = str(Irms) + "\n"
+            conn.send(message.encode())
+        except:
+            print("Connection lost. Waiting again...")
+            conn.close()
+            conn, addr = server.accept()
+
+        # ----------------------------
+        # SAVE CSV (your existing)
+        # ----------------------------
+        df = pd.DataFrame([{"Irms": Irms}])
+        file = "dataset.csv"
+        df.to_csv(file, mode='a', header=not os.path.exists(file), index=False)
+
+        time.sleep(0.1)
+
+except KeyboardInterrupt:
+    spi.close()
+    conn.close()
+    server.close()
+    print("Stopped safely")
